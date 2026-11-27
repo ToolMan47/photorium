@@ -40,6 +40,9 @@
     lostAt: -1e9,
     frozen: null,          // 選定構圖的固定目標：{ id, kind, target, horizonTarget }
     jump: 0,               // 自動主體突然跳到別處的連續次數
+    anchor: null,          // 自動主體穩定後的隱形追蹤點（不顯示「已鎖定」）
+    stable: 0,             // 自動主體連續穩定的次數
+    disagree: 0,           // 偵測結果和隱形追蹤點不一致的連續次數
     disp: null,            // 畫面上實際繪製的位置（逐格平滑）
     dir: { axis: null },   // 目前提示的方向（加遲滯，避免左右來回）
     chipIds: '',
@@ -299,6 +302,28 @@
     if (state.sceneMode === 'auto' && ((!E.PROFILES[type].faces && a.subject.kind === 'person' && !lockedFace) || (type === 'food' && !opts.food))) {
       a = E.analyze(data, Object.assign({}, opts, { faces: lockedFace ? opts.faces : (E.PROFILES[type].faces ? opts.faces : []), food: type === 'food' }));
     }
+    /*
+     * 隱形追蹤：自動主體穩定約 1.5 秒後，記下它的樣子，之後用模板比對跟著同一個東西。
+     * 遠景、大場景的顯著性很不穩（前景欄杆、倒影、燈光都會搶），
+     * 沒有這一步時，手機一移動主體就可能換成別的東西，提示會來回打轉。
+     */
+    const autoSubj = !isStill && !state.lock && !a.subject.kind && state.sceneMode !== 'food' && type !== 'food';
+    if (!autoSubj) { state.anchor = null; state.stable = 0; }
+    else if (state.anchor) {
+      const N = state.anchor;
+      trackPatch(N, data);
+      if (state.anchor) {
+        const d = Math.hypot(a.subject.cx - N.cx, a.subject.cy - N.cy);
+        state.disagree = d > 0.3 ? state.disagree + 1 : 0;
+        if (state.disagree > 12) { state.anchor = null; state.stable = 0; state.disagree = 0; state.frozen = null; } // 使用者真的換了拍攝對象
+        else {
+          const S = a.subject;
+          S.box = { x: clamp01(N.cx + N.rx), y: clamp01(N.cy + N.ry), w: N.rw, h: N.rh };
+          S.box.w = Math.min(S.box.w, 1 - S.box.x); S.box.h = Math.min(S.box.h, 1 - S.box.y);
+          S.cx = N.cx; S.cy = N.cy; S.area = S.box.w * S.box.h;
+        }
+      }
+    }
     // 自動偵測的主體突然跳到很遠的地方：要連續出現約 1 秒才採用，否則沿用原本的主體
     if (!isStill && state.smooth && !a.subject.kind && !state.smooth.subject.kind) {
       const ps = state.smooth.subject;
@@ -319,6 +344,18 @@
       if (a.horizon.valid && s.horizon.valid) {
         a.horizon.y = lerp(s.horizon.y, a.horizon.y);
         a.horizon.angle = Math.round(lerp(s.horizon.angle, a.horizon.angle) * 2) / 2;
+      }
+    }
+    if (autoSubj && !state.anchor) {
+      const ps = state.smooth && state.smooth.subject, S = a.subject;
+      state.stable = ps && !ps.kind && Math.hypot(S.cx - ps.cx, S.cy - ps.cy) < 0.05 && state.jump === 0 ? state.stable + 1 : 0;
+      if (state.stable >= 6) {
+        const bw = Math.min(0.35, Math.max(0.08, S.box.w)), bh = Math.min(0.35, Math.max(0.08, S.box.h));
+        const tpl = samplePatch(data, S.cx, S.cy, bw, bh);
+        const base = patchDiff(tpl, samplePatch(data, S.cx + 2 / data.width, S.cy, bw, bh));
+        state.anchor = { type: 'patch', soft: true, cx: S.cx, cy: S.cy, bw, bh, tpl, base, miss: 0,
+          rx: S.box.x - S.cx, ry: S.box.y - S.cy, rw: S.box.w, rh: S.box.h };
+        state.disagree = 0;
       }
     }
     state.smooth = a;
@@ -411,7 +448,7 @@
     }
     if (best.d > Math.max(14, L.base * 2.2)) {
       L.miss = (L.miss || 0) + 1;
-      if (L.miss > 6) lostLock();
+      if (L.miss > 6) { if (L.soft) { state.anchor = null; state.stable = 0; } else lostLock(); }
       return;
     }
     L.miss = 0;
@@ -421,8 +458,10 @@
     for (let k = 0; k < now.length; k++) L.tpl[k] = L.tpl[k] * 0.9 + now[k] * 0.1;
   }
 
+  function clamp01(v) { return Math.max(0, Math.min(1, v)); }
   function setLock(L) {
     state.lock = L;
+    state.anchor = null; state.stable = 0;
     els.lockTag.hidden = !L;
     els.howto.hidden = !!L;
     state.prevTargets = {};
@@ -549,6 +588,7 @@
   function setSceneMode(m) {
     if (m === 'food') askTiltPermission(); // 這裡是使用者點擊，iPhone 才允許詢問
     state.sceneMode = m;
+    state.anchor = null; state.stable = 0;
     try { localStorage.setItem('photorium.sceneMode', m); } catch (e) { /* 無法儲存時忽略 */ }
     state.scene.ema = null; state.scene.guess = null; state.scene.candCount = 0;
     state.scene.type = null; // 強制重設
@@ -735,12 +775,13 @@
     const ddx = mirror ? -c.aim.dx : c.aim.dx, ddy = c.aim.dy; // 主體在螢幕上要移動的量
     const D = state.dir;
     const ax = Math.abs(ddx), ay = Math.abs(ddy);
-    if (D.axis === 'x' && ax < 0.02) D.axis = null;
-    if (D.axis === 'y' && ay < 0.02) D.axis = null;
+    const tol = c.aim.tol || 0.045; // 主體越大，容許範圍越寬（engine.okTolerance）
+    if (D.axis === 'x' && ax < tol * 0.5) D.axis = null;
+    if (D.axis === 'y' && ay < tol * 0.5) D.axis = null;
     // 另一軸明顯差更多時就換過去提示
     if (D.axis === 'x' && ay > ax * 1.5 + 0.03) D.axis = 'y';
     else if (D.axis === 'y' && ax > ay * 1.5 + 0.03) D.axis = 'x';
-    if (!D.axis) { if (Math.max(ax, ay) > 0.05) D.axis = ax >= ay ? 'x' : 'y'; }
+    if (!D.axis) { if (Math.max(ax, ay) > tol) D.axis = ax >= ay ? 'x' : 'y'; }
     if (D.axis === 'x') return ddx < 0 ? '→ 手機往右' : '← 手機往左';
     if (D.axis === 'y') return ddy < 0 ? '↓ 手機往下' : '↑ 手機往上';
     return '';
@@ -751,8 +792,10 @@
     let text, ok = false;
     const dist = c.aim.dist;
     const sizeIssue = !!c.aim.sizeText;
-    // 遲滯：距離 < 0.04 進入「到位」，> 0.075 才離開，避免在邊界一直閃
-    state.okLatched = state.okLatched ? (dist < 0.075 && !sizeIssue) : (dist < 0.04 && !sizeIssue);
+    // 遲滯：兩軸都在容許範圍內就「到位」，超過 1.6 倍才離開，避免在邊界一直閃。
+    // 和方向提示用同一個標準，不會出現「沒有方向提示、卻又不算到位」的情況
+    const tol = c.aim.tol || 0.045;
+    state.okLatched = state.okLatched ? (dist < tol * 1.6 && !sizeIssue) : (dist <= tol && !sizeIssue);
     if (state.mode === 'crop') {
       const keep = Math.round(c.crop.w * c.crop.h * 100);
       if (c.crop.w > 0.97) text = '不需裁切，直接拍就是這個構圖';
@@ -762,7 +805,8 @@
     } else {
       ok = state.okLatched;
       const angleHint = (c.extra || []).find((t) => /°/.test(t));
-      const move = angleHint || phoneDir(c) || c.aim.sizeText || '';
+      const cutHint = (c.extra || []).find((t) => /被切到/.test(t));
+      const move = angleHint || cutHint || phoneDir(c) || c.aim.sizeText || '';
       if (state.source === 'still') text = ok ? '構圖到位' : `拍攝時：${move.replace(/^[→←↑↓] /, '') || '微調位置'}`;
       else if (ok) text = '構圖到位，可以拍了';
       else if (performance.now() - state.lostAt < 2500) text = '主體跟丟了，請再點一次';

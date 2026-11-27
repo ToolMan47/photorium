@@ -537,6 +537,14 @@ button { cursor: pointer; }
     for (const c of comps) {
       const wf = (c.x1 - c.x0 + 1) / w, hf = (c.y1 - c.y0 + 1) / h;
       c.rank = c.sum * (wf > 0.7 ? 0.3 : 1) * (hf > 0.85 ? 0.3 : 1) * (wf * hf > 0.45 ? 0.5 : 1);
+      // 貼著畫面下緣或左右緣的東西，常是近處的欄杆、柱子、路人（實拍：繫船柱被當成主體，蓋過遠處的建築）
+      // 顯著性在邊緣有刻意壓低，所以離邊緣 4% 內就算貼著
+      const mx = w * 0.04, my = h * 0.04;
+      const atBottom = c.y1 >= h - 1 - my, atSide = c.x0 <= mx || c.x1 >= w - 1 - mx;
+      const central = c.x0 > w * 0.15 && c.x1 < w * 0.85;
+      if (atBottom && atSide) c.rank *= 0.15;          // 角落：幾乎都是近處的雜物
+      else if (atBottom && !central) c.rank *= 0.35;
+      else if (atSide) c.rank *= 0.6;
     }
     comps.sort((a, b) => b.rank - a.rank);
     const best = Object.assign({}, comps[0]);
@@ -1122,7 +1130,7 @@ button { cursor: pointer; }
     night: {
       // 暗的天空不是「留白」；夜景常有水面倒影
       drop: ['space'], bonus: { reflection: 10, horizon: 6, thirds: 2 },
-      faces: true, tip: '夜景：手機拿穩或靠著東西，按下快門後停一下；點一下亮處把曝光往下拉，保留燈光的顏色；強光旁有霧光就先擦鏡頭。',
+      faces: true, tip: '夜景：網頁只能擷取影片畫面，沒有手機相機的夜間模式，畫質會差一截。建議用這裡找好位置和構圖，再切到手機相機拍；手機拿穩或靠著東西，強光旁有霧光就先擦鏡頭。',
     },
     object: {
       drop: ['horizon', 'reflection'], bonus: { fill: 16, thirds: 2, center: 6 },
@@ -1461,6 +1469,14 @@ button { cursor: pointer; }
         for (const t of tips) if (!c.tips.includes(t)) c.tips.push(t);
       }
     }
+    if (!P && S.kind !== 'dish' && S.kind !== 'food') {
+      const k = clamp((Math.max(S.box.w, S.box.h) - 0.3) / 0.3, 0, 1);
+      for (const c of out) {
+        if (c.id === 'center') c.score += 30 * k;
+        if (c.id === 'thirds' || c.id === 'golden') c.score -= 20 * k;
+      }
+    }
+    for (const c of out) if (c.aim && c.aim.dist <= c.aim.tol) c.score += 6;
     const list = applyProfile(out, opts.type || 'general', a);
     // 畫面品質提示放在最前面（所有構圖共用）
     const qt = a.quality ? qualityTips(a.quality, a.subject) : [];
@@ -1632,6 +1648,11 @@ button { cursor: pointer; }
     // 額外的拍攝提示（主體大小、拍攝角度）：沒做到就不算「到位」
     const extra = (o.extra || []).slice();
     extra.sized = !!o.span;
+    // 主體被畫面左右邊緣切到（而且沒有寬到整個畫面）→ 先把它完整拍進來
+    if (!id.startsWith('f-') && S.kind !== 'person' && S.box.w < 0.85) {
+      if (S.box.x <= 0.01) extra.unshift('主體左邊被切到：手機往左一點，把它完整拍進來');
+      else if (S.box.x + S.box.w >= 0.99) extra.unshift('主體右邊被切到：手機往右一點，把它完整拍進來');
+    }
     if (o.span) {
       const span = Math.max(S.box.w, S.box.h);
       if (span < o.span.min) extra.push('靠近一點');
@@ -1656,11 +1677,23 @@ button { cursor: pointer; }
    * 手機往右移時，畫面中的東西會往左跑，所以「主體要往左」＝「手機往右」。
    * dx、dy 是主體在畫面中需要移動的量；sizeText 是遠近提示。
    */
+  /*
+   * 到位的容許範圍：主體越大，越不需要精準到幾個百分比
+   * （大建築、大場景的「中心」本身就不明確，太嚴格會一直對不到）。
+   */
+  function okTolerance(S) {
+    if (!S || !S.box) return 0.045;
+    const span = Math.max(S.box.w, S.box.h);
+    return 0.045 + 0.055 * clamp((span - 0.25) / 0.4, 0, 1);
+  }
+
   function aimHint(from, to, S, size, extra) {
     const dx = to.x - from.x, dy = to.y - from.y;
-    const d = Math.hypot(dx, dy);
+    // 距離用「兩軸中較大的那個」：和方向提示用同一個標準，
+    // 避免出現「沒有任何方向提示、卻又不算到位」的死區（實拍時一直對不到的原因之一）
+    const d = Math.max(Math.abs(dx), Math.abs(dy));
     const parts = [];
-    const thr = 0.045;
+    const thr = okTolerance(S);
     if (Math.abs(dx) > thr) parts.push(dx < 0 ? '手機往右' : '手機往左');
     if (Math.abs(dy) > thr) parts.push(dy < 0 ? '手機往下' : '手機往上');
     const nDir = parts.length;
@@ -1670,10 +1703,10 @@ button { cursor: pointer; }
     if (!size && !(extra && extra.sized) && S && S.kind !== 'person' && S.area > 0.55) parts.push('退後一點');
     if (S && S.kind === 'person' && (S.headTop < 0.01 || S.chin > 0.99)) parts.push('退後一點');
     for (const e of extra || []) if (!parts.includes(e)) parts.push(e);
-    return { dx, dy, dist: d, text: parts.join('、'), sizeText: parts.slice(nDir).join('、'), ok: parts.length === 0 };
+    return { dx, dy, dist: d, tol: thr, text: parts.join('、'), sizeText: parts.slice(nDir).join('、'), ok: parts.length === 0 };
   }
 
-  const api = { analyze, suggest, findDishes, edgeClutter, qualityTips, QUALITY, fitCrop, bestCrop, aimHint, classifyScene, classifyFeatures, sceneFeatures, SCENE_FEATURES, SCENE_TYPES, PROFILES, PHI };
+  const api = { analyze, suggest, okTolerance, findDishes, edgeClutter, qualityTips, QUALITY, fitCrop, bestCrop, aimHint, classifyScene, classifyFeatures, sceneFeatures, SCENE_FEATURES, SCENE_TYPES, PROFILES, PHI };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.PhotoriumEngine = api;
 })(typeof window !== 'undefined' ? window : globalThis);
@@ -2058,6 +2091,9 @@ button { cursor: pointer; }
     lostAt: -1e9,
     frozen: null,          // 選定構圖的固定目標：{ id, kind, target, horizonTarget }
     jump: 0,               // 自動主體突然跳到別處的連續次數
+    anchor: null,          // 自動主體穩定後的隱形追蹤點（不顯示「已鎖定」）
+    stable: 0,             // 自動主體連續穩定的次數
+    disagree: 0,           // 偵測結果和隱形追蹤點不一致的連續次數
     disp: null,            // 畫面上實際繪製的位置（逐格平滑）
     dir: { axis: null },   // 目前提示的方向（加遲滯，避免左右來回）
     chipIds: '',
@@ -2317,6 +2353,28 @@ button { cursor: pointer; }
     if (state.sceneMode === 'auto' && ((!E.PROFILES[type].faces && a.subject.kind === 'person' && !lockedFace) || (type === 'food' && !opts.food))) {
       a = E.analyze(data, Object.assign({}, opts, { faces: lockedFace ? opts.faces : (E.PROFILES[type].faces ? opts.faces : []), food: type === 'food' }));
     }
+    /*
+     * 隱形追蹤：自動主體穩定約 1.5 秒後，記下它的樣子，之後用模板比對跟著同一個東西。
+     * 遠景、大場景的顯著性很不穩（前景欄杆、倒影、燈光都會搶），
+     * 沒有這一步時，手機一移動主體就可能換成別的東西，提示會來回打轉。
+     */
+    const autoSubj = !isStill && !state.lock && !a.subject.kind && state.sceneMode !== 'food' && type !== 'food';
+    if (!autoSubj) { state.anchor = null; state.stable = 0; }
+    else if (state.anchor) {
+      const N = state.anchor;
+      trackPatch(N, data);
+      if (state.anchor) {
+        const d = Math.hypot(a.subject.cx - N.cx, a.subject.cy - N.cy);
+        state.disagree = d > 0.3 ? state.disagree + 1 : 0;
+        if (state.disagree > 12) { state.anchor = null; state.stable = 0; state.disagree = 0; state.frozen = null; } // 使用者真的換了拍攝對象
+        else {
+          const S = a.subject;
+          S.box = { x: clamp01(N.cx + N.rx), y: clamp01(N.cy + N.ry), w: N.rw, h: N.rh };
+          S.box.w = Math.min(S.box.w, 1 - S.box.x); S.box.h = Math.min(S.box.h, 1 - S.box.y);
+          S.cx = N.cx; S.cy = N.cy; S.area = S.box.w * S.box.h;
+        }
+      }
+    }
     // 自動偵測的主體突然跳到很遠的地方：要連續出現約 1 秒才採用，否則沿用原本的主體
     if (!isStill && state.smooth && !a.subject.kind && !state.smooth.subject.kind) {
       const ps = state.smooth.subject;
@@ -2337,6 +2395,18 @@ button { cursor: pointer; }
       if (a.horizon.valid && s.horizon.valid) {
         a.horizon.y = lerp(s.horizon.y, a.horizon.y);
         a.horizon.angle = Math.round(lerp(s.horizon.angle, a.horizon.angle) * 2) / 2;
+      }
+    }
+    if (autoSubj && !state.anchor) {
+      const ps = state.smooth && state.smooth.subject, S = a.subject;
+      state.stable = ps && !ps.kind && Math.hypot(S.cx - ps.cx, S.cy - ps.cy) < 0.05 && state.jump === 0 ? state.stable + 1 : 0;
+      if (state.stable >= 6) {
+        const bw = Math.min(0.35, Math.max(0.08, S.box.w)), bh = Math.min(0.35, Math.max(0.08, S.box.h));
+        const tpl = samplePatch(data, S.cx, S.cy, bw, bh);
+        const base = patchDiff(tpl, samplePatch(data, S.cx + 2 / data.width, S.cy, bw, bh));
+        state.anchor = { type: 'patch', soft: true, cx: S.cx, cy: S.cy, bw, bh, tpl, base, miss: 0,
+          rx: S.box.x - S.cx, ry: S.box.y - S.cy, rw: S.box.w, rh: S.box.h };
+        state.disagree = 0;
       }
     }
     state.smooth = a;
@@ -2429,7 +2499,7 @@ button { cursor: pointer; }
     }
     if (best.d > Math.max(14, L.base * 2.2)) {
       L.miss = (L.miss || 0) + 1;
-      if (L.miss > 6) lostLock();
+      if (L.miss > 6) { if (L.soft) { state.anchor = null; state.stable = 0; } else lostLock(); }
       return;
     }
     L.miss = 0;
@@ -2439,8 +2509,10 @@ button { cursor: pointer; }
     for (let k = 0; k < now.length; k++) L.tpl[k] = L.tpl[k] * 0.9 + now[k] * 0.1;
   }
 
+  function clamp01(v) { return Math.max(0, Math.min(1, v)); }
   function setLock(L) {
     state.lock = L;
+    state.anchor = null; state.stable = 0;
     els.lockTag.hidden = !L;
     els.howto.hidden = !!L;
     state.prevTargets = {};
@@ -2567,6 +2639,7 @@ button { cursor: pointer; }
   function setSceneMode(m) {
     if (m === 'food') askTiltPermission(); // 這裡是使用者點擊，iPhone 才允許詢問
     state.sceneMode = m;
+    state.anchor = null; state.stable = 0;
     try { localStorage.setItem('photorium.sceneMode', m); } catch (e) { /* 無法儲存時忽略 */ }
     state.scene.ema = null; state.scene.guess = null; state.scene.candCount = 0;
     state.scene.type = null; // 強制重設
@@ -2753,12 +2826,13 @@ button { cursor: pointer; }
     const ddx = mirror ? -c.aim.dx : c.aim.dx, ddy = c.aim.dy; // 主體在螢幕上要移動的量
     const D = state.dir;
     const ax = Math.abs(ddx), ay = Math.abs(ddy);
-    if (D.axis === 'x' && ax < 0.02) D.axis = null;
-    if (D.axis === 'y' && ay < 0.02) D.axis = null;
+    const tol = c.aim.tol || 0.045; // 主體越大，容許範圍越寬（engine.okTolerance）
+    if (D.axis === 'x' && ax < tol * 0.5) D.axis = null;
+    if (D.axis === 'y' && ay < tol * 0.5) D.axis = null;
     // 另一軸明顯差更多時就換過去提示
     if (D.axis === 'x' && ay > ax * 1.5 + 0.03) D.axis = 'y';
     else if (D.axis === 'y' && ax > ay * 1.5 + 0.03) D.axis = 'x';
-    if (!D.axis) { if (Math.max(ax, ay) > 0.05) D.axis = ax >= ay ? 'x' : 'y'; }
+    if (!D.axis) { if (Math.max(ax, ay) > tol) D.axis = ax >= ay ? 'x' : 'y'; }
     if (D.axis === 'x') return ddx < 0 ? '→ 手機往右' : '← 手機往左';
     if (D.axis === 'y') return ddy < 0 ? '↓ 手機往下' : '↑ 手機往上';
     return '';
@@ -2769,8 +2843,10 @@ button { cursor: pointer; }
     let text, ok = false;
     const dist = c.aim.dist;
     const sizeIssue = !!c.aim.sizeText;
-    // 遲滯：距離 < 0.04 進入「到位」，> 0.075 才離開，避免在邊界一直閃
-    state.okLatched = state.okLatched ? (dist < 0.075 && !sizeIssue) : (dist < 0.04 && !sizeIssue);
+    // 遲滯：兩軸都在容許範圍內就「到位」，超過 1.6 倍才離開，避免在邊界一直閃。
+    // 和方向提示用同一個標準，不會出現「沒有方向提示、卻又不算到位」的情況
+    const tol = c.aim.tol || 0.045;
+    state.okLatched = state.okLatched ? (dist < tol * 1.6 && !sizeIssue) : (dist <= tol && !sizeIssue);
     if (state.mode === 'crop') {
       const keep = Math.round(c.crop.w * c.crop.h * 100);
       if (c.crop.w > 0.97) text = '不需裁切，直接拍就是這個構圖';
@@ -2780,7 +2856,8 @@ button { cursor: pointer; }
     } else {
       ok = state.okLatched;
       const angleHint = (c.extra || []).find((t) => /°/.test(t));
-      const move = angleHint || phoneDir(c) || c.aim.sizeText || '';
+      const cutHint = (c.extra || []).find((t) => /被切到/.test(t));
+      const move = angleHint || cutHint || phoneDir(c) || c.aim.sizeText || '';
       if (state.source === 'still') text = ok ? '構圖到位' : `拍攝時：${move.replace(/^[→←↑↓] /, '') || '微調位置'}`;
       else if (ok) text = '構圖到位，可以拍了';
       else if (performance.now() - state.lostAt < 2500) text = '主體跟丟了，請再點一次';

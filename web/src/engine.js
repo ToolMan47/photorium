@@ -247,6 +247,14 @@
     for (const c of comps) {
       const wf = (c.x1 - c.x0 + 1) / w, hf = (c.y1 - c.y0 + 1) / h;
       c.rank = c.sum * (wf > 0.7 ? 0.3 : 1) * (hf > 0.85 ? 0.3 : 1) * (wf * hf > 0.45 ? 0.5 : 1);
+      // 貼著畫面下緣或左右緣的東西，常是近處的欄杆、柱子、路人（實拍：繫船柱被當成主體，蓋過遠處的建築）
+      // 顯著性在邊緣有刻意壓低，所以離邊緣 4% 內就算貼著
+      const mx = w * 0.04, my = h * 0.04;
+      const atBottom = c.y1 >= h - 1 - my, atSide = c.x0 <= mx || c.x1 >= w - 1 - mx;
+      const central = c.x0 > w * 0.15 && c.x1 < w * 0.85;
+      if (atBottom && atSide) c.rank *= 0.15;          // 角落：幾乎都是近處的雜物
+      else if (atBottom && !central) c.rank *= 0.35;
+      else if (atSide) c.rank *= 0.6;
     }
     comps.sort((a, b) => b.rank - a.rank);
     const best = Object.assign({}, comps[0]);
@@ -832,7 +840,7 @@
     night: {
       // 暗的天空不是「留白」；夜景常有水面倒影
       drop: ['space'], bonus: { reflection: 10, horizon: 6, thirds: 2 },
-      faces: true, tip: '夜景：手機拿穩或靠著東西，按下快門後停一下；點一下亮處把曝光往下拉，保留燈光的顏色；強光旁有霧光就先擦鏡頭。',
+      faces: true, tip: '夜景：網頁只能擷取影片畫面，沒有手機相機的夜間模式，畫質會差一截。建議用這裡找好位置和構圖，再切到手機相機拍；手機拿穩或靠著東西，強光旁有霧光就先擦鏡頭。',
     },
     object: {
       drop: ['horizon', 'reflection'], bonus: { fill: 16, thirds: 2, center: 6 },
@@ -1171,6 +1179,14 @@
         for (const t of tips) if (!c.tips.includes(t)) c.tips.push(t);
       }
     }
+    if (!P && S.kind !== 'dish' && S.kind !== 'food') {
+      const k = clamp((Math.max(S.box.w, S.box.h) - 0.3) / 0.3, 0, 1);
+      for (const c of out) {
+        if (c.id === 'center') c.score += 30 * k;
+        if (c.id === 'thirds' || c.id === 'golden') c.score -= 20 * k;
+      }
+    }
+    for (const c of out) if (c.aim && c.aim.dist <= c.aim.tol) c.score += 6;
     const list = applyProfile(out, opts.type || 'general', a);
     // 畫面品質提示放在最前面（所有構圖共用）
     const qt = a.quality ? qualityTips(a.quality, a.subject) : [];
@@ -1342,6 +1358,11 @@
     // 額外的拍攝提示（主體大小、拍攝角度）：沒做到就不算「到位」
     const extra = (o.extra || []).slice();
     extra.sized = !!o.span;
+    // 主體被畫面左右邊緣切到（而且沒有寬到整個畫面）→ 先把它完整拍進來
+    if (!id.startsWith('f-') && S.kind !== 'person' && S.box.w < 0.85) {
+      if (S.box.x <= 0.01) extra.unshift('主體左邊被切到：手機往左一點，把它完整拍進來');
+      else if (S.box.x + S.box.w >= 0.99) extra.unshift('主體右邊被切到：手機往右一點，把它完整拍進來');
+    }
     if (o.span) {
       const span = Math.max(S.box.w, S.box.h);
       if (span < o.span.min) extra.push('靠近一點');
@@ -1366,11 +1387,23 @@
    * 手機往右移時，畫面中的東西會往左跑，所以「主體要往左」＝「手機往右」。
    * dx、dy 是主體在畫面中需要移動的量；sizeText 是遠近提示。
    */
+  /*
+   * 到位的容許範圍：主體越大，越不需要精準到幾個百分比
+   * （大建築、大場景的「中心」本身就不明確，太嚴格會一直對不到）。
+   */
+  function okTolerance(S) {
+    if (!S || !S.box) return 0.045;
+    const span = Math.max(S.box.w, S.box.h);
+    return 0.045 + 0.055 * clamp((span - 0.25) / 0.4, 0, 1);
+  }
+
   function aimHint(from, to, S, size, extra) {
     const dx = to.x - from.x, dy = to.y - from.y;
-    const d = Math.hypot(dx, dy);
+    // 距離用「兩軸中較大的那個」：和方向提示用同一個標準，
+    // 避免出現「沒有任何方向提示、卻又不算到位」的死區（實拍時一直對不到的原因之一）
+    const d = Math.max(Math.abs(dx), Math.abs(dy));
     const parts = [];
-    const thr = 0.045;
+    const thr = okTolerance(S);
     if (Math.abs(dx) > thr) parts.push(dx < 0 ? '手機往右' : '手機往左');
     if (Math.abs(dy) > thr) parts.push(dy < 0 ? '手機往下' : '手機往上');
     const nDir = parts.length;
@@ -1380,10 +1413,10 @@
     if (!size && !(extra && extra.sized) && S && S.kind !== 'person' && S.area > 0.55) parts.push('退後一點');
     if (S && S.kind === 'person' && (S.headTop < 0.01 || S.chin > 0.99)) parts.push('退後一點');
     for (const e of extra || []) if (!parts.includes(e)) parts.push(e);
-    return { dx, dy, dist: d, text: parts.join('、'), sizeText: parts.slice(nDir).join('、'), ok: parts.length === 0 };
+    return { dx, dy, dist: d, tol: thr, text: parts.join('、'), sizeText: parts.slice(nDir).join('、'), ok: parts.length === 0 };
   }
 
-  const api = { analyze, suggest, findDishes, edgeClutter, qualityTips, QUALITY, fitCrop, bestCrop, aimHint, classifyScene, classifyFeatures, sceneFeatures, SCENE_FEATURES, SCENE_TYPES, PROFILES, PHI };
+  const api = { analyze, suggest, okTolerance, findDishes, edgeClutter, qualityTips, QUALITY, fitCrop, bestCrop, aimHint, classifyScene, classifyFeatures, sceneFeatures, SCENE_FEATURES, SCENE_TYPES, PROFILES, PHI };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.PhotoriumEngine = api;
 })(typeof window !== 'undefined' ? window : globalThis);
