@@ -11,7 +11,7 @@
     fileIn: $('fileIn'), fileBtn: $('fileBtn'), shutter: $('shutter'), sceneBtn: $('sceneBtn'), sceneLabel: $('sceneLabel'),
     result: $('result'), resultImg: $('resultImg'), resultMeta: $('resultMeta'), resultTitle: $('resultTitle'),
     showCrop: $('showCrop'), showOrig: $('showOrig'), saveCrop: $('saveCrop'), saveOrig: $('saveOrig'),
-    closeResult: $('closeResult'), toast: $('toast'), video: $('video'),
+    closeResult: $('closeResult'), scorePop: $('scorePop'), toast: $('toast'), video: $('video'),
     lockTag: $('lockTag'), howto: $('howto'), types: $('types'), typeTip: $('typeTip'),
   };
   const ctx = els.view.getContext('2d');
@@ -856,7 +856,46 @@
     showResult(state.shot.primary);
     els.result.hidden = false;
     els.closeResult.focus();
+    showScore(shotScore(c, state.analysis));
   }
+
+  /*
+   * 拍照分數（測試、調整用）：
+   *   構圖適合度 50% ＋ 位置準度 50%，每個畫面品質問題扣 8 分。
+   *   位置準度：在容許範圍內 100；超出後線性下降，偏差 25% 時為 0。
+   *   裁切預覽模式看裁切後的殘差，取景提示模式看實際取景。
+   */
+  function shotScore(c, a) {
+    const tol = (c.aim && c.aim.tol) || 0.045;
+    const off = state.mode === 'crop' ? (c.cropResidual || 0) : c.aim.dist;
+    const pos = off <= tol ? 100 : Math.max(0, 100 * (1 - (off - tol) / (0.25 - tol)));
+    const qt = a && a.quality ? E.qualityTips(a.quality, a.subject) : [];
+    const size = c.aim && c.aim.sizeText ? c.aim.sizeText : '';
+    const total = Math.max(0, Math.min(100, Math.round(c.score * 0.5 + pos * 0.5 - qt.length * 8)));
+    const r = { total, comp: c.name, fit: Math.round(c.score), pos: Math.round(pos), off: Math.round(off * 100),
+      ok: off <= tol, quality: qt, size, type: (state.scene && state.scene.type) || '' };
+    try { console.log('[Photorium] shot score', r); } catch (e) { /* 忽略 */ }
+    return r;
+  }
+
+  let scoreTimer = 0;
+  function showScore(r) {
+    const el = els.scorePop;
+    const cls = r.total >= 75 ? 'good' : r.total >= 55 ? 'mid' : 'bad';
+    const note = r.quality[0] ? r.quality[0].split('：')[0] : (r.size || (r.ok ? '位置到位' : ''));
+    el.innerHTML = '';
+    const num = document.createElement('div'); num.className = 'num ' + cls; num.textContent = r.total;
+    const info = document.createElement('div'); info.className = 'info';
+    const b = document.createElement('b'); b.textContent = `${r.comp}　適合度 ${r.fit}`;
+    const s1 = document.createElement('span'); s1.textContent = `位置 ${r.pos}（偏 ${r.off}%）· 品質問題 ${r.quality.length}`;
+    info.append(b, s1);
+    if (note) { const s2 = document.createElement('span'); s2.textContent = note; info.append(s2); }
+    el.append(num, info);
+    el.classList.remove('fade'); el.hidden = false;
+    clearTimeout(scoreTimer);
+    scoreTimer = setTimeout(() => { el.classList.add('fade'); scoreTimer = setTimeout(() => { el.hidden = true; }, 400); }, 2600);
+  }
+  els.scorePop.addEventListener('click', () => { clearTimeout(scoreTimer); els.scorePop.hidden = true; });
 
   function showResult(which) {
     const s = state.shot;

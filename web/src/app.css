@@ -166,6 +166,22 @@ button { cursor: pointer; }
 .shutter.ready span { background: var(--ok); }
 
 /* 拍攝結果 */
+/* 拍照後的分數小提示（測試、調整用），幾秒後自動消失 */
+.score-pop {
+  position: fixed; left: 50%; top: max(14px, env(safe-area-inset-top, 0px)); transform: translateX(-50%);
+  z-index: 30; background: var(--panel-2); color: var(--fg); border: 1px solid var(--line);
+  border-radius: 10px; padding: 8px 14px; display: flex; align-items: center; gap: 12px;
+  max-width: calc(100% - 32px); box-shadow: 0 6px 24px rgba(0,0,0,0.45);
+  opacity: 1; transition: opacity .35s;
+}
+.score-pop[hidden] { display: none; }
+.score-pop.fade { opacity: 0; }
+.score-pop .num { font-family: var(--font-mono); font-size: 26px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1; }
+.score-pop .num.good { color: var(--ok); } .score-pop .num.mid { color: var(--focus); } .score-pop .num.bad { color: var(--warn); }
+.score-pop .info { font-size: 12.5px; line-height: 1.45; min-width: 0; }
+.score-pop .info b { font-weight: 700; }
+.score-pop .info span { color: var(--muted); display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+@media (prefers-reduced-motion: reduce) { .score-pop { transition: none; } }
 .result {
   position: fixed; inset: 0; background: rgba(8, 8, 7, 0.92); z-index: 20;
   display: flex; align-items: center; justify-content: center;
