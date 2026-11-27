@@ -229,6 +229,7 @@ button { cursor: pointer; }
       <button type="button" class="type" data-type="landscape" role="radio">風景</button>
       <button type="button" class="type" data-type="perspective" role="radio">延伸</button>
       <button type="button" class="type" data-type="object" role="radio">物品</button>
+      <button type="button" class="type" data-type="night" role="radio">夜景</button>
     </div>
     <div class="modes" role="tablist" aria-label="檢視方式">
       <button type="button" role="tab" id="modeAim" class="mode on" aria-selected="true">取景提示</button>
@@ -473,6 +474,7 @@ button { cursor: pointer; }
       dishes,
       stats: sceneStats(d, Lb, mag, w, h),
       vanish: vanishingPoint(gx, gy, mag, w, h),
+      quality: qualityStats(d, Lb, mag, Sal, w, h, subject, opts.faces || []),
     };
   }
 
@@ -668,6 +670,98 @@ button { cursor: pointer; }
       diagDir: d1 > d2 ? '\\' : '/',
       diagDominance: Math.max(d1, d2) / ((d1 + d2) || 1),
     };
+  }
+
+  // ---------- 畫面品質（所有類型共用） ----------
+  /*
+   * 量測幾個常見的「拍壞了」：
+   *  topEmpty / bottomEmpty：從上（下）緣開始，連續幾成的畫面沒有任何東西（顯著性低、沒有邊緣）
+   *  edgeCuts：碰到畫面邊緣、又不是主體的顯著物體（常見是路人被切一半）
+   *  glow：暗場景裡，亮光周圍大片平滑的中等亮度區域（鏡頭髒或起霧造成的光暈）
+   *  clipped：主體範圍內過曝（RGB 都接近 255）的比例
+   */
+  function qualityStats(d, Lb, mag, Sal, w, h, S, faces) {
+    const n = w * h;
+    let mMean = 0; for (let i = 0; i < n; i++) mMean += mag[i]; mMean /= n;
+    const rowEmpty = (y) => {
+      let sMax = 0, mSum = 0;
+      for (let x = 0; x < w; x++) { const i = y * w + x; if (Sal[i] > sMax) sMax = Sal[i]; mSum += mag[i]; }
+      return sMax < 0.3 && mSum / w < mMean * 0.6;
+    };
+    let top = 0; while (top < h && rowEmpty(top)) top++;
+    let bot = 0; while (bot < h && rowEmpty(h - 1 - bot)) bot++;
+
+    // 邊緣切到東西：四邊各分成三段，每段取 6% 寬的帶狀區域，
+    // 看「顯著性 × 邊緣密度」是否明顯高於整張畫面（路人、雜物被切一半時，邊緣那一段會特別熱鬧）
+    const sb = S.box;
+    const edgeCuts = [];
+    let salMean = 0; for (let i = 0; i < n; i++) salMean += Sal[i]; salMean /= n;
+    const segs = [];
+    const bandX = Math.max(2, Math.round(w * 0.06)), bandY = Math.max(2, Math.round(h * 0.06));
+    const sideDefs = [
+      ['左', (t) => [0, bandX, Math.floor(t * h / 3), Math.floor((t + 1) * h / 3)]],
+      ['右', (t) => [w - bandX, w, Math.floor(t * h / 3), Math.floor((t + 1) * h / 3)]],
+      ['下', (t) => [Math.floor(t * w / 3), Math.floor((t + 1) * w / 3), h - bandY, h]],
+      ['上', (t) => [Math.floor(t * w / 3), Math.floor((t + 1) * w / 3), 0, bandY]],
+    ];
+    for (const [side, rect] of sideDefs) for (let t = 0; t < 3; t++) {
+      const [ax, bx, ay, by] = rect(t);
+      let ss = 0, mm = 0, cnt = 0, inS = 0;
+      for (let y = ay; y < by; y++) for (let x = ax; x < bx; x++) {
+        const i = y * w + x; ss += Sal[i]; mm += mag[i]; cnt++;
+        const u = x / w, v = y / h;
+        if (u >= sb.x && u <= sb.x + sb.w && v >= sb.y && v <= sb.y + sb.h) inS++;
+      }
+      if (!cnt || inS > cnt * 0.5) continue; // 主體本身碰到邊緣不算
+      segs.push({ side, t, score: (ss / cnt) / (salMean || 1) * Math.min(2, (mm / cnt) / (mMean || 1)) });
+    }
+    // 註：依顯著性判斷「切到」在 250 張測試照片中誤報太多（夜景天際線延伸到邊緣也會觸發），
+    // 目前只保留量測值（segs），提示只用下面的人臉判斷。真正的路人偵測需要人體偵測模型。
+    // 人臉貼著左右或下緣 → 人被切到
+    for (const f of faces) {
+      // 主角本人（最大的臉）貼邊由人像提示處理，這裡只管其他人
+      if (f === faces[0] && S.kind === 'person') continue;
+      if (f.cx - f.size * 0.6 < 0.01) edgeCuts.push({ sides: ['左'], area: f.size * f.size, face: true });
+      if (f.cx + f.size * 0.6 > 0.99) edgeCuts.push({ sides: ['右'], area: f.size * f.size, face: true });
+    }
+
+    // 光暈：暗場景 + 有強光 + 大片平滑的中等亮度
+    const Ls = Array.from(Lb).sort((a, b) => a - b);
+    const median = Ls[n >> 1], p995 = Ls[Math.floor(n * 0.995)], p90 = Ls[Math.floor(n * 0.9)];
+    let topL = 0; const topRows = Math.max(1, Math.round(h * 0.2));
+    for (let i = 0; i < topRows * w; i++) topL += Lb[i];
+    topL /= topRows * w;
+    let veil = 0;
+    for (let i = 0; i < n; i++) if (Lb[i] > 35 && Lb[i] < 170 && mag[i] < mMean * 0.5) veil++;
+    // 過曝
+    let clip = 0, sn = 0; // sn = 主體內的亮部像素
+    const x0 = Math.floor(sb.x * w), x1 = Math.ceil((sb.x + sb.w) * w), y0 = Math.floor(sb.y * h), y1 = Math.ceil((sb.y + sb.h) * h);
+    for (let y = Math.max(0, y0); y < Math.min(h, y1); y++) for (let x = Math.max(0, x0); x < Math.min(w, x1); x++) {
+      const j = (y * w + x) * 4, L = (d[j] + d[j + 1] + d[j + 2]) / 3;
+      if (Sal[y * w + x] < 0.35) continue; // 主體框裡不顯著的部分（常是天空）不算
+      if (L >= 160) { sn++; if (L >= 240) clip++; }
+    }
+    return {
+      topEmpty: top / h, bottomEmpty: bot / h, edgeCuts, segs,
+      // 夜景／暗處（依 250 張測試照片的夜景標註調整）：
+      //  - 連最亮的一成畫面都不太亮（p90 ≤ 150）：iPhone 夜間模式拍的夜景大多如此
+      //  - 或上方兩成是暗的天空、整體偏暗：中間有大片強光（例如聖誕樹）時用這條
+      night: p90 <= 150 || (topL <= 40 && median <= 80), median, p90, topL, veil: veil / n,
+      clipped: sn ? clip / sn : 0,
+    };
+  }
+
+  // 依品質量測產生提示（門檻依測試照片集調整，見 tools/quality.js）
+  const QUALITY = { topEmpty: 0.25, bottomEmpty: 0.3, cutArea: 0, veil: 0.32, clipped: 0.2 };
+  function qualityTips(q, S) {
+    const tips = [];
+    // 註：過曝提示在測試照片中多半誤報（白牆、招牌、陰天的天空），手機相機本身也會控制曝光，目前不提示
+    if (q.night && q.veil > QUALITY.veil) tips.push('亮光周圍有一大片霧光，可能是鏡頭髒了：先擦一下鏡頭再拍');
+    if (q.topEmpty > QUALITY.topEmpty) tips.push(`上方約 ${Math.round(q.topEmpty * 100)}% 是空的：手機往下一點，或靠近主體`);
+    else if (q.bottomEmpty > QUALITY.bottomEmpty) tips.push(`下方約 ${Math.round(q.bottomEmpty * 100)}% 是空的：手機往上一點，或靠近主體`);
+    const sides = [...new Set(q.edgeCuts.filter((c) => c.face).flatMap((c) => c.sides))];
+    if (sides.length) tips.push(`畫面${sides.join('、')}側邊緣有人被切到一半：等他離開、換個角度，或讓他完整入鏡`);
+    return tips;
   }
 
   // ---------- 盤子偵測（美食模式） ----------
@@ -941,7 +1035,7 @@ button { cursor: pointer; }
   }
 
   const SCENE_TYPES = {
-    portrait: '人像', food: '美食', landscape: '風景', perspective: '延伸', object: '物品',
+    portrait: '人像', food: '美食', landscape: '風景', perspective: '延伸', object: '物品', night: '夜景',
   };
 
   /*
@@ -952,7 +1046,14 @@ button { cursor: pointer; }
    */
   function classifyScene(a, model) {
     const P = a.person;
-    return classifyFeatures(sceneFeatures(a), P ? P.faceSize : 0, model);
+    const r = classifyFeatures(sceneFeatures(a), P ? P.faceSize : 0, model);
+    // 夜景／暗處：人像（看得到臉）優先，其次才是夜景，最後才看其他類型。
+    // 依 250 張測試照片：標註為夜景的 40 張找到 37 張；另有 23 張被判為夜景，多半是燈光秀、室內暗處。
+    if (r.type !== 'portrait' && a.quality && a.quality.night) {
+      const probs = Object.assign({}, r.probs, { night: 0.7 });
+      return { type: 'night', conf: 0.7, probs, base: r };
+    }
+    return r;
   }
 
   // 依特徵向量與最大臉寬判斷（測試工具會快取特徵，直接呼叫這個）
@@ -1009,6 +1110,11 @@ button { cursor: pointer; }
     perspective: {
       drop: ['fill', 'space'], bonus: { center: 20, diagonal: 22, thirds: -5, horizon: -10 },
       faces: false, tip: '延伸：讓道路、走廊、建築的線條往遠方收斂，盡頭放在中央或三分點。',
+    },
+    night: {
+      // 暗的天空不是「留白」；夜景常有水面倒影
+      drop: ['space'], bonus: { reflection: 10, horizon: 6, thirds: 2 },
+      faces: true, tip: '夜景：手機拿穩或靠著東西，按下快門後停一下；點一下亮處把曝光往下拉，保留燈光的顏色；強光旁有霧光就先擦鏡頭。',
     },
     object: {
       drop: ['horizon', 'reflection'], bonus: { fill: 16, thirds: 2, center: 6 },
@@ -1348,6 +1454,9 @@ button { cursor: pointer; }
       }
     }
     const list = applyProfile(out, opts.type || 'general', a);
+    // 畫面品質提示放在最前面（所有構圖共用）
+    const qt = a.quality ? qualityTips(a.quality, a.subject) : [];
+    for (const c of list) c.tips = qt.concat(c.tips.filter((t) => !qt.includes(t)));
     for (const c of list) c.score = Math.round(clamp(c.score, 5, 98));
     list.sort((p, q) => q.score - p.score);
     return list;
@@ -1556,7 +1665,7 @@ button { cursor: pointer; }
     return { dx, dy, dist: d, text: parts.join('、'), sizeText: parts.slice(nDir).join('、'), ok: parts.length === 0 };
   }
 
-  const api = { analyze, suggest, findDishes, edgeClutter, fitCrop, bestCrop, aimHint, classifyScene, classifyFeatures, sceneFeatures, SCENE_FEATURES, SCENE_TYPES, PROFILES, PHI };
+  const api = { analyze, suggest, findDishes, edgeClutter, qualityTips, QUALITY, fitCrop, bestCrop, aimHint, classifyScene, classifyFeatures, sceneFeatures, SCENE_FEATURES, SCENE_TYPES, PROFILES, PHI };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.PhotoriumEngine = api;
 })(typeof window !== 'undefined' ? window : globalThis);
