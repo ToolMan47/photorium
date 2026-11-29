@@ -847,6 +847,11 @@
       cropUrl: crop.toDataURL('image/jpeg', 0.92),
       time: new Date(),
     };
+    // 先把 JPG 準備好：iPhone 的分享選單必須在點按鈕的當下同步打開，不能等編碼
+    state.shot.blobs = {};
+    const shotRef = state.shot;
+    full.toBlob((b) => { shotRef.blobs.orig = b; }, 'image/jpeg', 0.92);
+    crop.toBlob((b) => { shotRef.blobs.crop = b; }, 'image/jpeg', 0.92);
     // 取景提示模式：照著提示對好後拍，成片就是取景畫面；裁切預覽模式：成片是裁切版本
     state.shot.primary = state.mode === 'crop' ? 'crop' : 'orig';
     state.shot.hasCrop = k.w < 0.97;
@@ -921,12 +926,29 @@
     return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
   }
 
+  // 手機（iPhone、Android）：用分享選單，選「儲存影像」就會存進相簿；下載只會存到「檔案」
+  const isMobile = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  function shareToPhotos(blob, name) {
+    if (!isMobile || window.claude || !navigator.share || !navigator.canShare || typeof File !== 'function') return false;
+    let file;
+    try { file = new File([blob], name, { type: 'image/jpeg' }); } catch (e) { return false; }
+    if (!navigator.canShare({ files: [file] })) return false;
+    els.toast.textContent = '在選單中點「儲存影像」，就會存到照片';
+    navigator.share({ files: [file] })
+      .then(() => { els.toast.textContent = '已完成'; })
+      .catch((e) => { els.toast.textContent = e && e.name === 'AbortError' ? '已取消' : '無法開啟分享選單，可以長按圖片選「加入照片」'; });
+    return true;
+  }
+
   async function save(which) {
     const s = state.shot;
     if (!s) return;
     const canvas = which === 'crop' ? s.crop : s.full;
     const name = `photorium-${stamp(s.time)}-${which === 'crop' ? s.comp.id : 'original'}.jpg`;
-    const blob = await new Promise((r) => canvas.toBlob(r, 'image/jpeg', 0.92));
+    const ready = s.blobs && s.blobs[which === 'crop' ? 'crop' : 'orig'];
+    if (ready && shareToPhotos(ready, name)) return; // 同步呼叫，iPhone 才允許打開分享選單
+    const blob = ready || await new Promise((r) => canvas.toBlob(r, 'image/jpeg', 0.92));
+    if (!ready && shareToPhotos(blob, name)) return;
     // 在 Claude 內：使用 downloads 能力；一般瀏覽器：直接下載
     let dl = null;
     if (window.claude && window.claude.use) { try { dl = await window.claude.use('downloads'); } catch (e) { dl = null; } }
